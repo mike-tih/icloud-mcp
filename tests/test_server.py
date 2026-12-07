@@ -1,6 +1,7 @@
 """End-to-end through the MCP protocol with the iCloud backends mocked out."""
 
 import asyncio
+from datetime import datetime, timedelta
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
@@ -18,8 +19,9 @@ from icloud_mcp.config import config
 class FakeIMAP:
     """Just enough of IMAPClient for the mail module."""
 
-    def __init__(self, messages):
+    def __init__(self, messages, dates=None):
         self.messages = messages  # uid -> (flags, raw bytes)
+        self.dates = dates or {}  # uid -> INTERNALDATE; defaults to UID order
         self.selected = None
         self.moved = []
         self.deleted = []
@@ -36,6 +38,11 @@ class FakeIMAP:
 
     def fetch(self, uids, fields):
         out = {}
+        if fields == [b"INTERNALDATE"]:
+            for uid in uids:
+                if uid in self.messages:
+                    out[uid] = {b"INTERNALDATE": self.dates.get(uid, datetime(2020, 1, 1) + timedelta(days=uid))}
+            return out
         for uid in uids:
             if uid in self.messages:
                 flags, raw = self.messages[uid]
@@ -117,6 +124,14 @@ def test_list_messages_newest_first(fake_imap):
     assert [i["id"] for i in items] == ["2", "1"]
     assert items[0]["unread"] is True and items[0]["has_attachments"] is True
     assert items[0]["body_text"] == "hello two"
+
+
+def test_list_messages_orders_by_internaldate_not_uid(fake_imap):
+    # After a bulk move, low UIDs can be the newest messages (issue #30).
+    fake_imap.messages[3] = _raw("old", "moved in later")
+    fake_imap.dates = {1: datetime(2026, 12, 6), 2: datetime(2026, 12, 5), 3: datetime(2021, 1, 1)}
+    items = _call("email_list_messages", limit=2).structured_content["result"]
+    assert [i["id"] for i in items] == ["1", "2"]
 
 
 def test_unread_only(fake_imap):

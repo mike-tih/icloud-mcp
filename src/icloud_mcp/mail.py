@@ -91,12 +91,41 @@ def _bodystructure_has_attachments(data: dict[Any, Any]) -> bool:
     return "attachment" in text or "filename" in text
 
 
-def _newest(uids: list[int], limit: int) -> list[int]:
-    uids = sorted(uids)
-    if limit and len(uids) > limit:
-        uids = uids[-limit:]
-    uids.reverse()
-    return uids
+_DATE_CHUNK = 1000
+
+
+def _newest(client: IMAPClient, uids: list[int], limit: int) -> list[int]:
+    """Return up to ``limit`` UIDs ordered by arrival date, newest first.
+
+    UIDs only follow arrival order until messages are bulk-moved or a folder is
+    renamed, so sort on INTERNALDATE (which survives COPY/MOVE) instead.
+    UID breaks ties and is the fallback when a date is missing.
+    """
+    uids = sorted(set(uids))
+    if not uids:
+        return []
+    dates: dict[int, Any] = {}
+    try:
+        for i in range(0, len(uids), _DATE_CHUNK):
+            chunk = uids[i : i + _DATE_CHUNK]
+            for uid, data in client.fetch(chunk, [b"INTERNALDATE"]).items():
+                value = data.get(b"INTERNALDATE") or data.get("INTERNALDATE")
+                if value is not None:
+                    dates[uid] = value
+    except Exception as e:
+        logger.warning("INTERNALDATE fetch failed (%s); ordering by UID", e)
+        dates = {}
+
+    def key(uid: int) -> tuple[float, int]:
+        value = dates.get(uid)
+        try:
+            ts = value.timestamp() if value is not None else float("-inf")
+        except (AttributeError, OverflowError, OSError, ValueError):
+            ts = float("-inf")
+        return ts, uid
+
+    ordered = sorted(uids, key=key, reverse=True)
+    return ordered[:limit] if limit else ordered
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +159,7 @@ def list_messages(
     try:
         client.select_folder(folder, readonly=True)
         uids = client.search(["UNSEEN"] if unread_only else ["ALL"])
-        return _fetch_summaries(client, _newest(list(uids), limit), folder, include_body)
+        return _fetch_summaries(client, _newest(client, list(uids), limit), folder, include_body)
     finally:
         close_imap_client(client)
 
@@ -196,7 +225,7 @@ def search_messages(
                 uids = list(client.search(criteria))
             except Exception:
                 return _local_search(client, folder, query, sender, recipient, subject, limit, include_body)
-        return _fetch_summaries(client, _newest(uids, limit), folder, include_body)
+        return _fetch_summaries(client, _newest(client, uids, limit), folder, include_body)
     finally:
         close_imap_client(client)
 
@@ -211,7 +240,7 @@ def _local_search(
     limit: int,
     include_body: bool,
 ) -> list[dict[str, Any]]:
-    uids = _newest(list(client.search(["ALL"])), max(limit * 10, 200))
+    uids = _newest(client, list(client.search(["ALL"])), max(limit * 10, 200))
     candidates = _fetch_summaries(client, uids, folder, include_body=False)
 
     def matches(item: dict[str, Any]) -> bool:
