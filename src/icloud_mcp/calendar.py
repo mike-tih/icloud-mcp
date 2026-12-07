@@ -25,7 +25,7 @@ from dateutil.rrule import rrulestr
 from .auth import require_auth
 from .config import config
 from .mail_utils import check_recipients_allowed, clean_rich_text, parse_recipients
-from .urls import ensure_icloud_url
+from .urls import ensure_dav_url
 
 logger = logging.getLogger(__name__)
 
@@ -45,18 +45,22 @@ def _get_caldav_client(email: str, password: str) -> caldav.DAVClient:
     return caldav.DAVClient(url=config.CALDAV_SERVER, username=email, password=password)
 
 
-def _client_for_url(url: str, email: str, password: str) -> caldav.DAVClient:
-    """DAV client bound to the host of ``url``.
+def _client_for_url(
+    url: str, email: str, password: str, kind: str, what: str
+) -> tuple[caldav.DAVClient, str]:
+    """Validate ``url`` and return a DAV client bound to its host plus the canonical URL.
 
     iCloud returns calendar/event URLs on per-user shards
     (``https://p72-caldav.icloud.com/...``). Using the generic
     ``caldav.icloud.com`` client for those URLs breaks URL joining.
+    Callers must use the returned URL, never the raw ID.
     """
-    url = ensure_icloud_url(url, "calendar/event")
+    url = ensure_dav_url(url, "caldav", what, kind)  # type: ignore[arg-type]
     parsed = urlparse(url)
-    return caldav.DAVClient(
+    client = caldav.DAVClient(
         url=f"{parsed.scheme}://{parsed.netloc}", username=email, password=password
     )
+    return client, url
 
 
 # ---------------------------------------------------------------------------
@@ -483,8 +487,10 @@ def list_events(
         raise ValueError("end_date must be after start_date")
 
     if calendar_id:
-        cal_client = _client_for_url(calendar_id, email, password)
-        calendars = [caldav.Calendar(client=cal_client, url=calendar_id)]
+        cal_client, calendar_url = _client_for_url(
+            calendar_id, email, password, "collection", "calendar"
+        )
+        calendars = [caldav.Calendar(client=cal_client, url=calendar_url)]
     else:
         calendars = _event_calendars(client.principal())
 
@@ -540,8 +546,10 @@ def _resolve_calendar(
     client: caldav.DAVClient, calendar_id: str | None, email: str, password: str
 ) -> caldav.Calendar:
     if calendar_id:
-        cal_client = _client_for_url(calendar_id, email, password)
-        calendar = caldav.Calendar(client=cal_client, url=calendar_id)
+        cal_client, calendar_url = _client_for_url(
+            calendar_id, email, password, "collection", "calendar"
+        )
+        calendar = caldav.Calendar(client=cal_client, url=calendar_url)
         if _supports_events(calendar) is False:
             raise ValueError(f"Cannot create events in calendar '{calendar_id}': {REMINDERS_NOTE}")
         return calendar
@@ -666,13 +674,25 @@ def create_event(
 
 
 def _load_event(event_id: str, email: str, password: str):
-    client = _client_for_url(event_id, email, password)
-    event = caldav.CalendarObjectResource(client=client, url=event_id)
+    """Load one event and check it really is one before anything writes to it.
+
+    Returns ``(client, event, canonical_url)``. Refuses anything that is not a
+    single calendar object with VEVENTs sharing one UID, so a calendar, a
+    contact or any other URL on the CalDAV host can never be updated or deleted
+    through the event tools.
+    """
+    client, url = _client_for_url(event_id, email, password, "item", "event")
+    event = caldav.CalendarObjectResource(client=client, url=url)
     try:
-        event.load()
+        event.load(multiget_fallback=False)
+        vcal = event.vobject_instance
     except Exception as e:
         raise ValueError(f"Could not load event {event_id}: {e}") from e
-    return client, event
+    vevents = getattr(vcal, "vevent_list", []) if vcal is not None else []
+    uids = {v.uid.value if hasattr(v, "uid") else None for v in vevents}
+    if getattr(vcal, "name", "").upper() != "VCALENDAR" or not vevents or len(uids) != 1:
+        raise ValueError(f"{event_id} is not a single calendar event; refusing to modify it")
+    return client, event, url
 
 
 def _set_datetime(prop: Any, new_value: date | datetime, timezone: str | None) -> None:
@@ -722,7 +742,7 @@ def update_event(
     email, password = require_auth()
     if attendees is not None:
         attendees = _validate_attendees(attendees)
-    client, event = _load_event(event_id, email, password)
+    client, event, event_url = _load_event(event_id, email, password)
     vevent = event.vobject_instance.vevent
 
     if summary is not None:
@@ -804,7 +824,10 @@ def update_event(
 
     try:
         updated_ical = event.vobject_instance.serialize()
-        client.put(event_id, updated_ical, {"Content-Type": "text/calendar; charset=utf-8"})
+        headers = {"Content-Type": "text/calendar; charset=utf-8"}
+        if event.etag:
+            headers["If-Match"] = event.etag
+        client.put(event_url, updated_ical, headers)
     except Exception as e:
         raise ValueError(f"Error saving event: {e}") from e
 
@@ -830,20 +853,22 @@ def update_event(
 
 def delete_event(event_id: str) -> dict[str, Any]:
     email, password = require_auth()
-    client = _client_for_url(event_id, email, password)
-    event = caldav.CalendarObjectResource(client=client, url=event_id)
+    # Refuse unless the URL loads as a single event: never delete blindly.
+    _client, event, event_url = _load_event(event_id, email, password)
 
     snapshot: dict[str, Any] | None = None
     ical_data: str | None = None
     try:
-        event.load()
-        vevent = event.vobject_instance.vevent
-        snapshot = _vevent_to_dict(vevent, event_id, "")
+        snapshot = _vevent_to_dict(event.vobject_instance.vevent, event_url, "")
         ical_data = event.vobject_instance.serialize()
     except Exception as e:
-        logger.warning("Could not load event before deletion: %s", e)
+        logger.warning("Could not read event details before deletion: %s", e)
 
-    event.delete()
+    # If-Match: delete exactly the version we just checked.
+    if event.etag:
+        event.delete(if_match=event.etag)
+    else:
+        event.delete()
 
     result: dict[str, Any] = {"status": "success", "message": f"Event {event_id} deleted"}
     if snapshot:

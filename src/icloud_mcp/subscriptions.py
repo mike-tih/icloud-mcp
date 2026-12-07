@@ -46,7 +46,7 @@ from .auth import require_auth
 from .calendar import _get_caldav_client, _parse_range_bound, _value_to_iso
 from .config import config
 from .mail_utils import clean_rich_text
-from .urls import ensure_icloud_url
+from .urls import ensure_dav_url
 
 logger = logging.getLogger("icloud_mcp.subscriptions")
 
@@ -532,8 +532,14 @@ def list_subscribed_events(
     unmatched = _unmatched_filters(discovered)
     subscriptions = [s for s in discovered if not _excluded(s["name"])]
     if calendar_id:
-        wanted = ensure_icloud_url(calendar_id, "calendar")
-        subscriptions = [s for s in subscriptions if s["id"].rstrip("/") == wanted.rstrip("/")]
+        wanted = ensure_dav_url(calendar_id, "caldav", "calendar")
+        def same(sub_id: str) -> bool:
+            try:
+                return ensure_dav_url(sub_id, "caldav", "calendar").rstrip("/") == wanted.rstrip("/")
+            except ValueError:
+                return False
+
+        subscriptions = [s for s in subscriptions if same(s["id"])]
         if not subscriptions:
             raise ValueError("calendar_id is not a subscribed calendar; see calendar_list_subscriptions")
 
