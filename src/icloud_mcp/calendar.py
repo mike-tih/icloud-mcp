@@ -157,10 +157,22 @@ def _vtimezone_block(tzid: str, first: date, last: date) -> str:
         component = icalendar.Timezone.from_tzinfo(
             ZoneInfo(tzid), first_date=first, last_date=last
         )
-        return component.to_ical().decode("utf-8").replace("\r\n", "\n").strip()
+        # Unfold (RFC 5545 3.1) so long RDATE lists can be split below.
+        text = component.to_ical().decode("utf-8").replace("\r\n ", "").replace("\r\n", "\n").strip()
     except Exception as e:  # pragma: no cover - depends on icalendar internals
         logger.debug("Could not build VTIMEZONE for %s: %s", tzid, e)
         return ""
+    # icalendar folds several transitions into one comma-separated RDATE. That is
+    # valid RFC 5545, but vobject (used to read events back) cannot parse it, so
+    # emit one RDATE line per date instead.
+    lines = []
+    for line in text.split("\n"):
+        name, sep, value = line.partition(":")
+        if sep and name.split(";")[0].upper() == "RDATE" and "," in value:
+            lines.extend(f"{name}:{v}" for v in value.split(","))
+        else:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def _value_to_iso(value: Any) -> str | None:
