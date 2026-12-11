@@ -13,7 +13,7 @@ from requests.auth import HTTPBasicAuth
 from .auth import require_auth
 from .config import config
 from .mail_utils import clean_rich_text
-from .urls import ensure_icloud_url
+from .urls import ensure_dav_url
 
 logger = logging.getLogger(__name__)
 
@@ -194,8 +194,18 @@ def list_contacts(limit: int | None = None) -> list[dict[str, Any]]:
     return result
 
 
+def _require_single_vcard(text: str, contact_id: str) -> Any:
+    try:
+        cards = list(vobject.readComponents(text))
+    except Exception as e:
+        raise ValueError(f"{contact_id} is not a contact: {e}") from e
+    if len(cards) != 1 or cards[0].name.upper() != "VCARD":
+        raise ValueError(f"{contact_id} is not a single contact; refusing to modify it")
+    return cards[0]
+
+
 def get_contact(contact_id: str) -> dict[str, Any]:
-    contact_id = ensure_icloud_url(contact_id, "contact")
+    contact_id = ensure_dav_url(contact_id, "carddav", "contact", "item")
     email, password = require_auth()
     session = _get_carddav_session(email, password)
     response = session.get(contact_id, timeout=TIMEOUT)
@@ -308,14 +318,14 @@ def update_contact(
     title: str | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
-    contact_id = ensure_icloud_url(contact_id, "contact")
+    contact_id = ensure_dav_url(contact_id, "carddav", "contact", "item")
     email, password = require_auth()
     session = _get_carddav_session(email, password)
 
     response = session.get(contact_id, timeout=TIMEOUT)
     response.raise_for_status()
     etag = response.headers.get("ETag", "")
-    vcard = vobject.readOne(response.text)
+    vcard = _require_single_vcard(response.text, contact_id)
 
     if name:
         if hasattr(vcard, "fn"):
@@ -337,10 +347,17 @@ def update_contact(
 
 
 def delete_contact(contact_id: str) -> dict[str, str]:
-    contact_id = ensure_icloud_url(contact_id, "contact")
+    contact_id = ensure_dav_url(contact_id, "carddav", "contact", "item")
     email, password = require_auth()
     session = _get_carddav_session(email, password)
-    response = session.delete(contact_id, timeout=TIMEOUT)
+    # Refuse unless the URL is a single vCard, then delete exactly that version.
+    response = session.get(contact_id, timeout=TIMEOUT)
+    response.raise_for_status()
+    _require_single_vcard(response.text, contact_id)
+    headers = {}
+    if response.headers.get("ETag"):
+        headers["If-Match"] = response.headers["ETag"]
+    response = session.delete(contact_id, headers=headers, timeout=TIMEOUT)
     response.raise_for_status()
     return {"status": "success", "message": f"Contact {contact_id} deleted"}
 
