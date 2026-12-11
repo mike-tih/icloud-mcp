@@ -12,13 +12,15 @@ Rules:
   ``caldav.icloud.com`` / ``pNN-caldav.icloud.com`` for calendars,
   ``contacts.icloud.com`` / ``pNN-contacts.icloud.com`` for contacts, plus the
   host of ``CALDAV_SERVER`` / ``CARDDAV_SERVER`` respectively;
+- no ``.``/``..``/empty path segments and no encoded ``/`` or ``\\``, also
+  after percent-decoding (clients and servers resolve them);
 - ``kind="item"`` (one event or contact) must not end in ``/``;
   ``kind="collection"`` (a calendar) must.
 """
 
 import re
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from urllib3.util import parse_url
 
@@ -88,6 +90,13 @@ def ensure_dav_url(url: str, service: Service, what: str, kind: Kind | None = No
     path = parts.path or "/"
     if not path.startswith("/"):
         raise ValueError(hint)
+    # HTTP clients resolve "." and ".." before sending, and servers may decode
+    # escapes, so ".../event.ics/.." or ".../%2e%2e" would reach the parent
+    # collection. Refuse dot segments, empty segments and encoded separators.
+    for segment in path.strip("/").split("/") if path != "/" else []:
+        decoded = unquote(segment)
+        if decoded in ("", ".", "..") or "/" in decoded or "\\" in decoded:
+            raise ValueError(f"{what} URL must not contain '.', '..', empty or encoded path segments: {url!r}")
     if kind == "item" and (path.endswith("/") or path.strip("/").count("/") < 1):
         raise ValueError(f"{what} ID must point to a single item, not a collection: {url!r}")
     if kind == "collection" and not path.endswith("/"):

@@ -57,6 +57,15 @@ def test_ensure_dav_url_accepts_list_tool_ids():
         "https://p72-caldav.icloud.com/1/calendars/h/x.ics#f",
         "https://p72-caldav.icloud.com/1/calendars/h/x%zz.ics",
         "https://p72-caldav.icloud.com/1/calendars/h/x y.ics",
+        # dot segments resolve to the parent collection (follow-up report)
+        "https://p72-caldav.icloud.com/1/calendars/h/x/..",
+        "https://p72-caldav.icloud.com/1/calendars/h/x/%2e%2e",
+        "https://p72-caldav.icloud.com/1/calendars/h/x/.%2E",
+        "https://p72-caldav.icloud.com/1/calendars/./h/x.ics",
+        "https://p72-caldav.icloud.com/1/calendars/h/../x.ics",
+        "https://p72-caldav.icloud.com/1/calendars//h/x.ics",
+        "https://p72-caldav.icloud.com/1/calendars/h%2fx.ics",
+        "https://p72-caldav.icloud.com/1/calendars/h%5cx.ics",
     ],
 )
 def test_ensure_dav_url_rejects(bad):
@@ -155,7 +164,7 @@ def fake_caldav(monkeypatch):
 
 
 def test_delete_event_refuses_calendar_url(fake_caldav):
-    for url in [CAL, CAL.rstrip("/"), CARD]:
+    for url in [CAL, CAL.rstrip("/"), CARD, EVENT + "/..", EVENT + "/%2E%2E"]:
         with pytest.raises(ValueError):
             calendar.delete_event(url)
     assert fake_caldav.deleted == []
