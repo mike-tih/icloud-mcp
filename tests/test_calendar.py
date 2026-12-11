@@ -150,6 +150,15 @@ def test_create_event_builds_valid_ical(monkeypatch):
     assert sent == ["a@x.com"]  # organizer is not invited to their own event
 
 
+@pytest.mark.parametrize("years", [1, 6, 30])
+def test_vtimezone_block_is_readable_by_vobject(years):
+    # vobject cannot parse comma-separated RDATEs, which icalendar emits.
+    block = calendar._vtimezone_block("Europe/Berlin", date(2025, 1, 1), date(2025 + years, 1, 1))
+    assert "BEGIN:VTIMEZONE" in block
+    assert all("," not in line for line in block.splitlines() if line.startswith("RDATE"))
+    vobject.readOne("BEGIN:VCALENDAR\nVERSION:2.0\n" + block + "\nEND:VCALENDAR\n")
+
+
 def test_create_all_day_event(monkeypatch):
     fake = _FakeCalendar()
     monkeypatch.setattr(calendar, "require_auth", lambda: ("me@icloud.com", "pw"))
